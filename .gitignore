@@ -53,3 +53,6 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+*~
+jack_fb_meter/fb_jack_meter
