@@ -55,6 +55,37 @@ static float metro_freq = 1800.0f;
 
 static int metro_beat_count = 0;
 
+/* MIDI note looper: channel 9, note 30 arms an 8-bar recording. */
+#define MIDI_LOOP_BARS 8
+#define MIDI_LOOP_BEATS (MIDI_LOOP_BARS * 4)
+#define MIDI_LOOP_MAX_EVENTS 8192
+
+typedef struct {
+    double beat;       /* Position within the 8-bar loop, in quarter notes */
+    uint8_t note;
+    uint8_t velocity;  /* 1..127 = note-on, 0 = note-off */
+} MidiLoopEvent;
+
+typedef enum {
+    LOOP_IDLE = 0,
+    LOOP_WAITING_FOR_BAR,
+    LOOP_RECORDING,
+    LOOP_PLAYING
+} MidiLoopState;
+
+/* All looper data below is owned by the JACK real-time thread. */
+static MidiLoopEvent midi_loop_events[MIDI_LOOP_MAX_EVENTS];
+static uint32_t midi_loop_event_count = 0;
+static uint32_t midi_loop_play_index = 0;
+static MidiLoopState midi_loop_state = LOOP_IDLE;
+static uint64_t metro_total_beats = 0;
+static double metro_beat_fraction = 0.0;
+static double metro_current_samples_per_beat = 24000.0;
+static int metro_clock_started = 0;
+static uint64_t midi_loop_record_start_beat = 0;
+static uint64_t midi_loop_play_start_beat = 0;
+static int midi_loop_play_during_wait = 0;
+
 /* --- Virtual Analog Polysynth State (Owned exclusively by JACK RT thread) --- */
 typedef enum {
     ENV_IDLE = 0,
@@ -236,47 +267,10 @@ static int jack_srate_cb(jack_nframes_t nframes, void *arg) {
 static int jack_process(jack_nframes_t nframes, void *arg) {
     (void)arg;
 
-    /* 1. Process incoming JACK MIDI events */
+    /* MIDI events are handled sample-accurately inside the audio loop. */
     void *midi_buf = jack_port_get_buffer(midi_in_port, nframes);
     jack_nframes_t event_count = jack_midi_get_event_count(midi_buf);
-    for (jack_nframes_t e = 0; e < event_count; e++) {
-        jack_midi_event_t ev;
-        if (jack_midi_event_get(&ev, midi_buf, e) == 0 && ev.size >= 1) {
-            uint8_t status = ev.buffer[0] & 0xF0;
-            if (status == 0x90 && ev.size >= 3) {
-                uint8_t note = ev.buffer[1] & 0x7F;
-                uint8_t vel  = ev.buffer[2] & 0x7F;
-                atomic_store_explicit(&note_vel[note], vel, memory_order_relaxed);
-                synth_note_on(note, vel);
-            } else if (status == 0x80 && ev.size >= 2) {
-                uint8_t note = ev.buffer[1] & 0x7F;
-                atomic_store_explicit(&note_vel[note], 0, memory_order_relaxed);
-                synth_note_off(note);
-            } else if (status == 0xE0 && ev.size >= 3) {
-                int bend = ((ev.buffer[2] & 0x7F) << 7) | (ev.buffer[1] & 0x7F);
-                float norm = ((float)bend - 8192.0f) / 8192.0f;
-                pitch_bend_mult = powf(2.0f, (norm * 2.0f) / 12.0f);
-            } else if (status == 0xB0 && ev.size >= 3) {
-                uint8_t cc  = ev.buffer[1] & 0x7F;
-                uint8_t val = ev.buffer[2] & 0x7F;
-		if (cc == 7) {
-		  atomic_store_explicit(&cc7_volume, val, memory_order_relaxed);
-
-		} else if (cc == 12) {
-		  atomic_store_explicit(&cc12_tempo, val, memory_order_relaxed);
-
-		} else if (cc == 13) {
-		  atomic_store_explicit(&cc13_volume, val, memory_order_relaxed);
-
-		} else if (cc == 123 || cc == 120) {		
-                    for (int n = 0; n < 128; n++) {
-                        atomic_store_explicit(&note_vel[n], 0, memory_order_relaxed);
-                    }
-                    synth_all_notes_off();
-                }
-            }
-        }
-    }
+    jack_nframes_t midi_event_index = 0;
 
     /* 2. Audio buffers */
     const jack_default_audio_sample_t *in_l =
@@ -329,6 +323,140 @@ static int jack_process(jack_nframes_t nframes, void *arg) {
     float out_max_l = 0.0f, out_max_r = 0.0f;
 
     for (jack_nframes_t i = 0; i < nframes; i++) {
+        /* Advance the shared metronome/looper beat clock at each beat edge. */
+        int beat_start = 0;
+        if (metro_samples_until_beat <= 0.0) {
+            beat_start = 1;
+            if (metro_clock_started) {
+                metro_total_beats++;
+            } else {
+                metro_clock_started = 1;
+                metro_total_beats = 0;
+            }
+            metro_beat_fraction = 0.0;
+            metro_current_samples_per_beat = samples_per_beat;
+        }
+
+        /* The first beat of each bar is the looper's transition point. */
+        if (beat_start && metro_beat_count == 0) {
+            if (midi_loop_state == LOOP_WAITING_FOR_BAR) {
+                midi_loop_event_count = 0;
+                midi_loop_play_index = 0;
+                midi_loop_record_start_beat = metro_total_beats;
+                midi_loop_play_during_wait = 0;
+                midi_loop_state = LOOP_RECORDING;
+            } else if (midi_loop_state == LOOP_RECORDING &&
+                       metro_total_beats - midi_loop_record_start_beat >= MIDI_LOOP_BEATS) {
+                midi_loop_state = LOOP_PLAYING;
+                midi_loop_play_start_beat = metro_total_beats;
+                midi_loop_play_index = 0;
+                synth_all_notes_off();
+            }
+        }
+
+        /* Consume MIDI events at their actual frame offsets in this JACK block. */
+        while (midi_event_index < event_count) {
+            jack_midi_event_t ev;
+            if (jack_midi_event_get(&ev, midi_buf, midi_event_index) != 0) {
+                midi_event_index++;
+                continue;
+            }
+            if (ev.time > i) break;
+            midi_event_index++;
+
+            if (ev.size < 1) continue;
+            uint8_t status = ev.buffer[0] & 0xF0;
+            uint8_t channel = ev.buffer[0] & 0x0F;
+
+            if (status == 0x90 && ev.size >= 3) {
+                uint8_t note = ev.buffer[1] & 0x7F;
+                uint8_t vel  = ev.buffer[2] & 0x7F;
+
+                /* MIDI channel numbers are 1-based: channel 9 has status nibble 8. */
+                if (channel == 9 && note == 30 && vel > 0) {
+                    if (midi_loop_state == LOOP_IDLE ||
+                        midi_loop_state == LOOP_PLAYING) {
+                        midi_loop_play_during_wait =
+                            (midi_loop_state == LOOP_PLAYING);
+                        midi_loop_state = LOOP_WAITING_FOR_BAR;
+                    }
+                    continue; /* The trigger pad itself is not sent to the synth/loop. */
+                }
+
+                atomic_store_explicit(&note_vel[note], vel, memory_order_relaxed);
+                if (vel > 0) synth_note_on(note, vel);
+                else synth_note_off(note);
+
+                if (midi_loop_state == LOOP_RECORDING &&
+                    midi_loop_event_count < MIDI_LOOP_MAX_EVENTS) {
+                    MidiLoopEvent *le = &midi_loop_events[midi_loop_event_count++];
+                    le->beat = (double)(metro_total_beats - midi_loop_record_start_beat)
+                             + metro_beat_fraction;
+                    le->note = note;
+                    le->velocity = vel;
+                }
+            } else if (status == 0x80 && ev.size >= 2) {
+                uint8_t note = ev.buffer[1] & 0x7F;
+                atomic_store_explicit(&note_vel[note], 0, memory_order_relaxed);
+                synth_note_off(note);
+
+                if (midi_loop_state == LOOP_RECORDING &&
+                    midi_loop_event_count < MIDI_LOOP_MAX_EVENTS) {
+                    MidiLoopEvent *le = &midi_loop_events[midi_loop_event_count++];
+                    le->beat = (double)(metro_total_beats - midi_loop_record_start_beat)
+                             + metro_beat_fraction;
+                    le->note = note;
+                    le->velocity = 0;
+                }
+            } else if (status == 0xE0 && ev.size >= 3) {
+                int bend = ((ev.buffer[2] & 0x7F) << 7) | (ev.buffer[1] & 0x7F);
+                float norm = ((float)bend - 8192.0f) / 8192.0f;
+                pitch_bend_mult = powf(2.0f, (norm * 2.0f) / 12.0f);
+            } else if (status == 0xB0 && ev.size >= 3) {
+                uint8_t cc  = ev.buffer[1] & 0x7F;
+                uint8_t val = ev.buffer[2] & 0x7F;
+                if (cc == 7) {
+                    atomic_store_explicit(&cc7_volume, val, memory_order_relaxed);
+                } else if (cc == 12) {
+                    atomic_store_explicit(&cc12_tempo, val, memory_order_relaxed);
+                } else if (cc == 13) {
+                    atomic_store_explicit(&cc13_volume, val, memory_order_relaxed);
+                } else if (cc == 123 || cc == 120) {
+                    for (int n = 0; n < 128; n++) {
+                        atomic_store_explicit(&note_vel[n], 0, memory_order_relaxed);
+                    }
+                    synth_all_notes_off();
+                }
+            }
+        }
+
+        /* Play back recorded notes against the same beat clock as the metronome. */
+        if (midi_loop_state == LOOP_PLAYING ||
+            (midi_loop_state == LOOP_WAITING_FOR_BAR && midi_loop_play_during_wait)) {
+            uint64_t elapsed_beats = metro_total_beats - midi_loop_play_start_beat;
+            if (elapsed_beats >= MIDI_LOOP_BEATS) {
+                uint64_t loops_elapsed = elapsed_beats / MIDI_LOOP_BEATS;
+                midi_loop_play_start_beat += loops_elapsed * MIDI_LOOP_BEATS;
+                midi_loop_play_index = 0;
+                synth_all_notes_off();
+                elapsed_beats %= MIDI_LOOP_BEATS;
+            }
+
+            double play_pos = (double)elapsed_beats + metro_beat_fraction;
+            while (midi_loop_play_index < midi_loop_event_count &&
+                   midi_loop_events[midi_loop_play_index].beat <= play_pos + 1.0e-12) {
+                MidiLoopEvent *le = &midi_loop_events[midi_loop_play_index++];
+                if (le->velocity > 0) {
+                    atomic_store_explicit(&note_vel[le->note], le->velocity,
+                                          memory_order_relaxed);
+                    synth_note_on(le->note, le->velocity);
+                } else {
+                    atomic_store_explicit(&note_vel[le->note], 0, memory_order_relaxed);
+                    synth_note_off(le->note);
+                }
+            }
+        }
+
         float sl = in_l[i];
         float sr = in_r[i];
 
@@ -393,12 +521,10 @@ static int jack_process(jack_nframes_t nframes, void *arg) {
 
 	/* ---------------- METRONOME ---------------- */
 
-	/* Trigger beat */
-	if (metro_samples_until_beat <= 0.0) {
-
+	/* Trigger the audible click on the same beat edge used by the looper. */
+	if (beat_start) {
 	  metro_samples_until_beat += samples_per_beat;
 
-	  /* Accent every fourth beat */
 	  if (metro_beat_count == 0) {
 	    metro_freq = 2200.0f;
 	  } else {
@@ -406,16 +532,17 @@ static int jack_process(jack_nframes_t nframes, void *arg) {
 	  }
 
 	  metro_beat_count = (metro_beat_count + 1) % 4;
-
 	  metro_phase = 0.0;
 	  metro_env = 1.0f;
-
-	  metro_phase_inc =
-	    2.0 * M_PI * (double)metro_freq / sample_rate;
+	  metro_phase_inc = 2.0 * M_PI * (double)metro_freq / sample_rate;
 	}
 
-	/* Advance beat clock */
+	/* Advance both beat clocks by one sample. */
 	metro_samples_until_beat -= 1.0;
+	if (metro_current_samples_per_beat > 0.0) {
+	  metro_beat_fraction += 1.0 / metro_current_samples_per_beat;
+	  if (metro_beat_fraction >= 1.0) metro_beat_fraction = 0.999999999;
+	}
 
 	/* Generate decaying sine click */
 	float metro_sample = 0.0f;
