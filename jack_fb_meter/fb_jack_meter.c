@@ -129,7 +129,8 @@ static void draw_meter_bar(uint8_t *backbuf, uint32_t line_len,
                            const struct fb_var_screeninfo *vinfo,
                            int x, int y, int w, int h,
                            float level, float hold) {
-  const int segments = 48;
+
+  const int segments = 28;
   const int gap = 2;
   int seg_h = (h - (segments - 1) * gap) / segments;
   if (seg_h < 2) seg_h = 2;
@@ -258,15 +259,21 @@ int main(void) {
   printf("fb_meter running on %ux%u (%ubpp). Press Ctrl+C to exit.\n",
 	 vinfo.xres, vinfo.yres, vinfo.bits_per_pixel);
 
-  /* Layout geometry scaled to current framebuffer resolution */
-  int bar_w = (int)vinfo.xres / 10;
-  if (bar_w < 36) bar_w = 36;
-  if (bar_w > 140) bar_w = 140;
-  int bar_gap = bar_w / 2;
-  int bar_h = ((int)vinfo.yres * 3) / 4;
-  int start_x = ((int)vinfo.xres - (bar_w * 2 + bar_gap)) / 2;
-  int start_y = ((int)vinfo.yres - bar_h) / 2;
+  /* Compact upper-left meter layout for 800x480 */
+  int margin_x = 24;
+  int margin_y = 24;
+  int pad      = 8;
 
+  int bar_w   = 22;
+  int bar_gap = 8;
+  int bar_h   = 170; /* Fits 28 segments cleanly: 28*4 + 27*2 = 166px */
+
+  int start_x = margin_x + pad;
+  int start_y = margin_y + pad;
+
+  int frame_w = bar_w * 2 + bar_gap + pad * 2;
+  int frame_h = bar_h + pad * 2;
+  
   uint32_t c_clear  = pack_color(10, 12, 16, &vinfo);
   uint32_t c_border = pack_color(55, 65, 80, &vinfo);
 
@@ -303,20 +310,23 @@ int main(void) {
     } else {
       hold_r *= 0.93f;
     }
-    /* Clear backbuffer & draw border frame */
+
+    /* Clear backbuffer & draw compact upper-left border frame */
     fill_rect(backbuf, finfo.line_length, vinfo.bits_per_pixel,
 	      0, 0, (int)vinfo.xres, (int)vinfo.yres, c_clear);
     fill_rect(backbuf, finfo.line_length, vinfo.bits_per_pixel,
-	      start_x - 12, start_y - 12,
-	      bar_w * 2 + bar_gap + 24, bar_h + 24, c_border);
+	      margin_x - 2, margin_y - 2,
+	      frame_w + 4, frame_h + 4, c_border);
     fill_rect(backbuf, finfo.line_length, vinfo.bits_per_pixel,
-	      start_x - 10, start_y - 10,
-	      bar_w * 2 + bar_gap + 20, bar_h + 20, c_clear);
+	      margin_x, margin_y,
+	      frame_w, frame_h, c_clear);
+
     /* Draw Left and Right stereo bars */
     draw_meter_bar(backbuf, finfo.line_length, &vinfo,
 		   start_x, start_y, bar_w, bar_h, disp_l, hold_l);
     draw_meter_bar(backbuf, finfo.line_length, &vinfo,
 		   start_x + bar_w + bar_gap, start_y, bar_w, bar_h, disp_r, hold_r);
+    
     /* Blit backbuffer to /dev/fb0 */
     memcpy(fbp, backbuf, screensize);
     usleep(16000);
