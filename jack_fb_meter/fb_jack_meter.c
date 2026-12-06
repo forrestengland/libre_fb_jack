@@ -55,7 +55,7 @@ static float metro_freq = 1800.0f;
 
 static int metro_beat_count = 0;
 
-/* MIDI note looper: channel 9, note 30 arms an 8-bar recording. */
+/* MIDI note looper: channel 10, note 30 toggles recording/playback. */
 #define MIDI_LOOP_BARS 8
 #define MIDI_LOOP_BEATS (MIDI_LOOP_BARS * 4)
 #define MIDI_LOOP_MAX_EVENTS 8192
@@ -84,7 +84,6 @@ static double metro_current_samples_per_beat = 24000.0;
 static int metro_clock_started = 0;
 static uint64_t midi_loop_record_start_beat = 0;
 static uint64_t midi_loop_play_start_beat = 0;
-static int midi_loop_play_during_wait = 0;
 
 /* --- Virtual Analog Polysynth State (Owned exclusively by JACK RT thread) --- */
 typedef enum {
@@ -343,8 +342,23 @@ static int jack_process(jack_nframes_t nframes, void *arg) {
                 midi_loop_event_count = 0;
                 midi_loop_play_index = 0;
                 midi_loop_record_start_beat = metro_total_beats;
-                midi_loop_play_during_wait = 0;
                 midi_loop_state = LOOP_RECORDING;
+
+                /* Capture notes already held at the exact start of the take.
+                   They become note-ons at loop beat zero, so they are present
+                   when the loop plays back from its beginning. */
+                for (int note = 0; note < 128; note++) {
+                    uint8_t held_vel = atomic_load_explicit(
+                        &note_vel[note], memory_order_relaxed);
+                    if (held_vel > 0 &&
+                        midi_loop_event_count < MIDI_LOOP_MAX_EVENTS) {
+                        MidiLoopEvent *le =
+                            &midi_loop_events[midi_loop_event_count++];
+                        le->beat = 0.0;
+                        le->note = (uint8_t)note;
+                        le->velocity = held_vel;
+                    }
+                }
             } else if (midi_loop_state == LOOP_RECORDING &&
                        metro_total_beats - midi_loop_record_start_beat >= MIDI_LOOP_BEATS) {
                 midi_loop_state = LOOP_PLAYING;
@@ -372,13 +386,20 @@ static int jack_process(jack_nframes_t nframes, void *arg) {
                 uint8_t note = ev.buffer[1] & 0x7F;
                 uint8_t vel  = ev.buffer[2] & 0x7F;
 
-                /* MIDI channel numbers are 1-based: channel 9 has status nibble 8. */
+                /* MIDI channel numbers are 1-based: channel 10 has status nibble 9. */
                 if (channel == 9 && note == 30 && vel > 0) {
-                    if (midi_loop_state == LOOP_IDLE ||
-                        midi_loop_state == LOOP_PLAYING) {
-                        midi_loop_play_during_wait =
-                            (midi_loop_state == LOOP_PLAYING);
+                    if (midi_loop_state == LOOP_IDLE) {
+                        /* Arm a fresh 8-bar take; recording begins on the next bar. */
                         midi_loop_state = LOOP_WAITING_FOR_BAR;
+                    } else {
+                        /* Pad press while armed, recording, or playing stops/cancels. */
+                        midi_loop_state = LOOP_IDLE;
+                        midi_loop_event_count = 0;
+                        midi_loop_play_index = 0;
+                        for (int n = 0; n < 128; n++) {
+                            atomic_store_explicit(&note_vel[n], 0, memory_order_relaxed);
+                        }
+                        synth_all_notes_off();
                     }
                     continue; /* The trigger pad itself is not sent to the synth/loop. */
                 }
@@ -431,8 +452,7 @@ static int jack_process(jack_nframes_t nframes, void *arg) {
         }
 
         /* Play back recorded notes against the same beat clock as the metronome. */
-        if (midi_loop_state == LOOP_PLAYING ||
-            (midi_loop_state == LOOP_WAITING_FOR_BAR && midi_loop_play_during_wait)) {
+        if (midi_loop_state == LOOP_PLAYING) {
             uint64_t elapsed_beats = metro_total_beats - midi_loop_play_start_beat;
             if (elapsed_beats >= MIDI_LOOP_BEATS) {
                 uint64_t loops_elapsed = elapsed_beats / MIDI_LOOP_BEATS;
