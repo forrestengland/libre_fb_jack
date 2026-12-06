@@ -40,6 +40,21 @@ static atomic_uchar note_vel[128];
 /* Lock-free MIDI CC 7 (Master Synth Volume, 0..127, default 100) */
 static atomic_uchar cc7_volume;
 
+/* Metronome MIDI controls */
+static atomic_uchar cc12_tempo;
+static atomic_uchar cc13_volume;
+
+/* Metronome state - owned by JACK RT thread */
+static double metro_samples_until_beat = 0.0;
+static double metro_phase = 0.0;
+static double metro_phase_inc = 0.0;
+
+static float metro_env = 0.0f;
+static float metro_gain = 0.0f;
+static float metro_freq = 1800.0f;
+
+static int metro_beat_count = 0;
+
 /* --- Virtual Analog Polysynth State (Owned exclusively by JACK RT thread) --- */
 typedef enum {
     ENV_IDLE = 0,
@@ -244,9 +259,16 @@ static int jack_process(jack_nframes_t nframes, void *arg) {
             } else if (status == 0xB0 && ev.size >= 3) {
                 uint8_t cc  = ev.buffer[1] & 0x7F;
                 uint8_t val = ev.buffer[2] & 0x7F;
-                if (cc == 7) {
-                    atomic_store_explicit(&cc7_volume, val, memory_order_relaxed);
-                } else if (cc == 123 || cc == 120) {
+		if (cc == 7) {
+		  atomic_store_explicit(&cc7_volume, val, memory_order_relaxed);
+
+		} else if (cc == 12) {
+		  atomic_store_explicit(&cc12_tempo, val, memory_order_relaxed);
+
+		} else if (cc == 13) {
+		  atomic_store_explicit(&cc13_volume, val, memory_order_relaxed);
+
+		} else if (cc == 123 || cc == 120) {		
                     for (int n = 0; n < 128; n++) {
                         atomic_store_explicit(&note_vel[n], 0, memory_order_relaxed);
                     }
@@ -278,6 +300,30 @@ static int jack_process(jack_nframes_t nframes, void *arg) {
     float vol_norm = (float)vol_cc / 127.0f;
     float target_vol_gain = 0.35f * (vol_norm * vol_norm);
     const float vol_smooth_coeff = 0.002f;
+
+    /* Metronome controls */
+    uint8_t tempo_cc = atomic_load_explicit(
+					    &cc12_tempo, memory_order_relaxed);
+
+    uint8_t metro_vol_cc = atomic_load_explicit(
+						&cc13_volume, memory_order_relaxed);
+
+    /* Map CC 0-127 to 40-240 BPM */
+    float bpm = 40.0f + (200.0f * tempo_cc / 127.0f);
+
+    double samples_per_beat =
+      sample_rate * 60.0 / (double)bpm;
+
+    /* Metronome volume */
+    float metro_vol_norm = (float)metro_vol_cc / 127.0f;
+    float metro_target_gain =
+      0.20f * metro_vol_norm * metro_vol_norm;
+
+    const float metro_smooth = 0.002f;
+
+    /* Click envelope: approximately 30 ms */
+    const float metro_env_step =
+      1.0f / (0.030f * (float)sample_rate);    
 
     float in_max_l = 0.0f, in_max_r = 0.0f;
     float out_max_l = 0.0f, out_max_r = 0.0f;
@@ -345,9 +391,63 @@ static int jack_process(jack_nframes_t nframes, void *arg) {
         smoothed_vol_gain += vol_smooth_coeff * (target_vol_gain - smoothed_vol_gain);
         synth_mix *= smoothed_vol_gain;
 
+	/* ---------------- METRONOME ---------------- */
+
+	/* Trigger beat */
+	if (metro_samples_until_beat <= 0.0) {
+
+	  metro_samples_until_beat += samples_per_beat;
+
+	  /* Accent every fourth beat */
+	  if (metro_beat_count == 0) {
+	    metro_freq = 2200.0f;
+	  } else {
+	    metro_freq = 1500.0f;
+	  }
+
+	  metro_beat_count = (metro_beat_count + 1) % 4;
+
+	  metro_phase = 0.0;
+	  metro_env = 1.0f;
+
+	  metro_phase_inc =
+	    2.0 * M_PI * (double)metro_freq / sample_rate;
+	}
+
+	/* Advance beat clock */
+	metro_samples_until_beat -= 1.0;
+
+	/* Generate decaying sine click */
+	float metro_sample = 0.0f;
+
+	if (metro_env > 0.0f) {
+
+	  metro_sample =
+	    (float)sin(metro_phase) * metro_env;
+
+	  metro_phase += metro_phase_inc;
+
+	  if (metro_phase >= 2.0 * M_PI) {
+	    metro_phase -= 2.0 * M_PI;
+	  }
+
+	  metro_env -= metro_env_step;
+
+	  if (metro_env < 0.0f) {
+	    metro_env = 0.0f;
+	  }
+	}
+
+	/* Smooth volume */
+	metro_gain += metro_smooth *
+	  (metro_target_gain - metro_gain);
+
+	metro_sample *= metro_gain;	
+
         /* Sum audio pass-through + polysynth output */
-        float ol = sl + synth_mix;
-        float or_ = sr + synth_mix;
+
+	float ol = sl + synth_mix + metro_sample;
+	float or_ = sr + synth_mix + metro_sample;
 
         if (ol > 1.0f) ol = 1.0f;
         else if (ol < -1.0f) ol = -1.0f;
@@ -734,6 +834,8 @@ int main(void) {
         atomic_init(&note_vel[i], 0);
     }
     atomic_init(&cc7_volume, 100);
+    atomic_init(&cc12_tempo, 51);  // Approximately 120 BPM
+    atomic_init(&cc13_volume, 0);    
     memset(voices, 0, sizeof(voices));
 
     /* 1. Open and map /dev/fb0 */
